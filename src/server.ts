@@ -1,9 +1,16 @@
-import { timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { Server } from '@hocuspocus/server'
 import type { Pool } from 'pg'
 import * as Y from 'yjs'
+import { initAccounts, session, ownsWorkspace } from './accounts.js'
+import { initShares } from './shares.js'
+import { httpHandler, uuid } from './http.js'
 
-// A single Hocuspocus process owns this workspace. Multiple writers would
+type Grant = { digest: string; expires: number; disconnect?: () => void }
+type Context = { grant?: Grant }
+const fingerprint = (token: string) => createHash('sha256').update(token).digest('hex')
+
+// A single Hocuspocus process owns all workspaces. Multiple writers would
 // need coordination before they could safely replace the stored state.
 export async function createServer(db: Pool, key: string, port: number, address: string) {
   if (!key || key.trim() !== key || key.length < 32)
@@ -15,7 +22,20 @@ export async function createServer(db: Pool, key: string, port: number, address:
     updated_at timestamptz NOT NULL DEFAULT now()
   )`)
 
-  return new Server({
+  await initAccounts(db)
+  await initShares(db)
+  // Include handshakes in progress so a logout cannot race a pending DB read.
+  const grants = new Set<Grant>()
+  const handle = httpHandler(db, (token) => {
+    const digest = fingerprint(token)
+    for (const grant of grants) {
+      if (grant.digest !== digest) continue
+      grant.expires = 0
+      grant.disconnect?.()
+    }
+  })
+
+  return new Server<Context>({
     port,
     address,
     quiet: true,
@@ -24,14 +44,51 @@ export async function createServer(db: Pool, key: string, port: number, address:
     maxDebounce: 2000,
     websocketOptions: { maxPayload: 16 * 1024 * 1024 },
     async onAuthenticate({ token, documentName }) {
-      const provided = Buffer.from(token ?? '')
-      if (
-        documentName !== 'workspace' ||
-        secret.length !== provided.length ||
-        !timingSafeEqual(secret, provided)
-      ) {
+      if (documentName === 'workspace') {
+        const provided = Buffer.from(token ?? '')
+        if (secret.length === provided.length && timingSafeEqual(secret, provided)) return
         throw new Error('Access denied')
       }
+
+      if (!token || token.length !== 43) throw new Error('Access denied')
+      const id = documentName.slice('workspace:'.length)
+      if (!documentName.startsWith('workspace:') || !uuid.test(id)) throw new Error('Access denied')
+      const grant: Grant = { digest: fingerprint(token), expires: Date.now() + 30_000 }
+      grants.add(grant)
+      try {
+        const auth = await session(db, token)
+        if (!auth || !(await ownsWorkspace(db, auth.user.id, id)) || grant.expires <= Date.now())
+          throw new Error('Access denied')
+        grant.expires = Date.parse(auth.expiresAt)
+        // A client can disappear before Hocuspocus calls connected().
+        setTimeout(() => {
+          if (!grant.disconnect) grants.delete(grant)
+        }, 30_000).unref()
+        return { grant }
+      } catch (error) {
+        grants.delete(grant)
+        throw error
+      }
+    },
+    async connected({ connection, context: { grant } }) {
+      if (!grant) return
+      grant.disconnect = () => connection.close({ code: 4401, reason: 'Session expired' })
+      let timer: NodeJS.Timeout
+      const expire = () => {
+        const remaining = grant.expires - Date.now()
+        if (remaining <= 0 || !grants.has(grant)) return grant.disconnect?.()
+        // Node timers have a signed 32-bit delay limit.
+        timer = setTimeout(expire, Math.min(remaining, 2_000_000_000)).unref()
+      }
+      connection.onClose(() => {
+        clearTimeout(timer)
+        grants.delete(grant)
+      })
+      expire()
+    },
+    async beforeHandleMessage({ context: { grant } }) {
+      if (grant && (grant.expires <= Date.now() || !grants.has(grant)))
+        throw new Error('Session expired')
     },
     async onLoadDocument({ documentName, document }) {
       const result = await db.query('SELECT state FROM raasta_workspaces WHERE name = $1', [
@@ -47,16 +104,7 @@ export async function createServer(db: Pool, key: string, port: number, address:
       )
     },
     async onRequest({ request, response }) {
-      if (request.url === '/health' && request.method === 'GET') {
-        try {
-          await db.query('SELECT 1')
-          response.writeHead(200).end('ok')
-        } catch {
-          response.writeHead(503).end('unavailable')
-        }
-      } else {
-        response.writeHead(404).end()
-      }
+      await handle(request, response)
       // Hocuspocus uses an empty rejection to skip its default HTTP handler.
       throw null
     },
