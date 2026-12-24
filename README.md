@@ -2,7 +2,7 @@
 
 Self-hosted TypeScript sync service for the cloud workspace in Raasta Notes.
 One server supports multiple accounts, private workspaces, live note
-collaboration and revocable read-only snapshots. Hocuspocus handles WebSockets, Yjs merges edits and
+sharing and revocable read-only snapshots. Hocuspocus handles WebSockets, Yjs merges edits and
 PostgreSQL stores user records, sessions, workspaces and published copies.
 
 ## Local setup
@@ -63,8 +63,10 @@ Back up PostgreSQL separately. Sync propagates deletions.
 - Workspace owners can invite registered accounts to one note. Confirm the
   account with each recipient first. Anyone can register an unused email
   address. Invites appear in **Shared with me** and send no email.
-  Viewers can follow edits. Editors can also change the Markdown while the
-  owner is away. Participants see each other's email usernames and cursors.
+  Notes has retired its standalone collaboration editor. New invitations
+  from Notes grant Viewer access and recipients can follow edits in real time.
+  The server still supports Editor grants, presence and cursors for compatible
+  clients. Existing editors retain write access until downgraded or removed.
   Changing a role or removing access disconnects that account from the room.
   Deleting the note revokes all live invitations. Readers can keep copies.
 - Each live room has its own Yjs document. A server-side connection to the
@@ -116,3 +118,16 @@ GET /health checks database reachability.
 `pnpm test` builds and runs tests. Set TEST_DATABASE_URL to a disposable
 PostgreSQL database to include client authentication, replication and restart
 testing. Each integration test creates and removes its own schema.
+
+## GitHub Actions
+
+Pushes and pull requests run the server suite against PostgreSQL 17,
+then run the Notes browser tests for accounts, sharing and sync. The workflow
+pins the public Notes checkout to a tested commit. Update that reference
+when the client protocol or browser tests change.
+
+The image job starts the production container and checks database health.
+Successful pushes to main publish that image to
+`ghcr.io/shayan15sa/raasta-cloud` with `latest` and `sha-<full commit>` tags.
+Deploy a specific commit tag for reproducible releases. Publishing does
+not restart existing installations. The local Compose files build from source.

@@ -1,0 +1,113 @@
+name: Test and publish
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TEST_DATABASE_URL: postgres://postgres:ci-only@127.0.0.1:5432/postgres
+    services:
+      db:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install --global pnpm@12.28.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - name: Check out the compatible Notes client
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shayan15sa/raasta-notes
+          ref: f1f0dc6cb0880f33e5915a8c7730fe872632bf30
+          path: notes
+          persist-credentials: false
+      - name: Prepare browser tests
+        working-directory: notes
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm exec playwright install --with-deps chromium
+      - name: Test accounts, sharing and sync with Notes
+        run: |
+          export DATABASE_URL="$TEST_DATABASE_URL"
+          export SYNC_KEY="$(openssl rand -hex 32)"
+          export TEST_SYNC_URL=ws://127.0.0.1:1234 TEST_SYNC_KEY="$SYNC_KEY"
+          node dist/index.js &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:1234/health
+          cd notes
+          pnpm e2e accounts.spec.ts cloud.spec.ts --workers=2
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      db:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build container
+        run: |
+          docker build --tag raasta:ci \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+      - name: Check the production container against PostgreSQL
+        run: |
+          docker run -d --name cloud --network host \
+            -e HOST=127.0.0.1 -e SYNC_KEY="$(openssl rand -hex 32)" \
+            -e DATABASE_URL=postgres://postgres:ci-only@127.0.0.1:5432/postgres raasta:ci
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:1234/health | grep -qx ok
+      - name: Publish tested image to GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag raasta:ci "$image:sha-$GITHUB_SHA"
+          docker tag raasta:ci "$image:latest"
+          docker push "$image:sha-$GITHUB_SHA"
+          docker push "$image:latest"
