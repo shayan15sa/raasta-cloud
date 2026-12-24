@@ -1,8 +1,8 @@
 # Raasta Cloud
 
 Self-hosted TypeScript sync service for the cloud workspace in Raasta Notes.
-One server supports multiple accounts, private workspaces and revocable
-read-only snapshots. Hocuspocus handles WebSockets, Yjs merges edits and
+One server supports multiple accounts, private workspaces, live note
+collaboration and revocable read-only snapshots. Hocuspocus handles WebSockets, Yjs merges edits and
 PostgreSQL stores user records, sessions, workspaces and published copies.
 
 ## Local setup
@@ -60,6 +60,18 @@ Back up PostgreSQL separately. Sync propagates deletions.
 - The legacy SYNC_KEY still grants full access to the original workspace
   only. Changing that key changes its local cache identity. Sync offline
   edits before rotating it.
+- Workspace owners can invite registered accounts to one note. Confirm the
+  account with each recipient first. Anyone can register an unused email
+  address. Invites appear in **Shared with me** and send no email.
+  Viewers can follow edits. Editors can also change the Markdown while the
+  owner is away. Participants see each other's email usernames and cursors.
+  Changing a role or removing access disconnects that account from the room.
+  Deleting the note revokes all live invitations. Readers can keep copies.
+- Each live room has its own Yjs document. A server-side connection to the
+  owner's workspace mirrors the note body while the room is loaded. On
+  opening a room, the workspace supplies the latest text. Invited users
+  receive the title in their inbox and the body in the room. Folders, tags
+  and other notes stay private. Published copies update separately.
 - One server process owns the Yjs documents. Each device loads the entire
   selected workspace. Keep workspaces small. The socket accepts messages
   up to 16 MiB. PostgreSQL snapshots are batched for up to two seconds.
@@ -81,13 +93,18 @@ All API bodies are JSON. Send a bearer token for private routes.
 | POST /api/register or /api/login | Exchange email and password for a session |
 | POST /api/logout | End the current session |
 | GET or POST /api/workspaces | List or create private workspaces |
+| GET /api/shared-with-me | List live notes shared with the current account |
+| GET /api/workspaces/:id/notes/:noteId/collaborators | List accounts and roles for a note as its owner |
+| PUT /api/workspaces/:id/notes/:noteId/collaborators | Set access by `email` and `role` (`viewer`, `editor` or `remove`) as the owner |
 | GET /api/workspaces/:id/shares | List published links, including copies of deleted notes |
 | PUT /api/workspaces/:id/shares/:noteId | Publish or replace an explicit title and Markdown snapshot |
 | DELETE /api/workspaces/:id/shares/:noteId | Revoke a link |
 | GET /api/shared/:token | Fetch a public snapshot without a session |
 
 For an account workspace use the Hocuspocus name `workspace:<uuid>` and the
-session token. The legacy name is `workspace` and uses SYNC_KEY.
+session token. For a live note use `live:<workspaceId>:<noteId>` and the
+participant's session token. The server enforces read-only sync for viewers.
+The legacy name is `workspace` and uses SYNC_KEY.
 
 ## Development
 

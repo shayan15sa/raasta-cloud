@@ -1,3 +1,5 @@
+import type { Hocuspocus } from '@hocuspocus/server'
+import { collaborators, sharedWithMe, setAccess } from './collaboration.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Pool } from 'pg'
 import {
@@ -53,7 +55,12 @@ function field(data: Record<string, unknown>, key: string, limit: number) {
   return value
 }
 
-export function httpHandler(db: Pool, disconnect: (token: string) => void) {
+export function httpHandler(
+  db: Pool,
+  disconnect: (token: string) => void,
+  invalidate: (name: string, userId?: string) => void,
+  instance: () => Hocuspocus,
+) {
   // Single-process guard on expensive password work. Use the actual peer,
   // never a forwarding header supplied by an untrusted client.
   const origins = new Set(
@@ -105,6 +112,33 @@ export function httpHandler(db: Pool, disconnect: (token: string) => void) {
         const name = field(await json(req), 'name', 240)
         return { workspace: await createWorkspace(db, owner, name) }
       }
+    }
+
+    if (method === 'GET' && path === '/api/shared-with-me')
+      return { notes: await sharedWithMe(db, owner) }
+
+    const access = /^\/api\/workspaces\/([^/]+)\/notes\/([^/]+)\/collaborators$/.exec(path)
+    if (
+      access &&
+      uuid.test(access[1]) &&
+      uuid.test(access[2]) &&
+      (await ownsWorkspace(db, owner, access[1]))
+    ) {
+      const room = { workspaceId: access[1], noteId: access[2] }
+      if (method === 'PUT') {
+        const data = await json(req)
+        await setAccess(
+          db,
+          instance(),
+          room,
+          owner,
+          field(data, 'email', 254),
+          field(data, 'role', 10),
+          invalidate,
+        )
+      }
+      if (method === 'GET' || method === 'PUT')
+        return { collaborators: await collaborators(db, room) }
     }
 
     const match = /^\/api\/workspaces\/([^/]+)\/shares(?:\/([^/]+))?$/.exec(path)
