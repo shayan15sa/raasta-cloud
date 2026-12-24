@@ -5,49 +5,137 @@ One server supports multiple accounts, private workspaces, live note
 sharing and revocable read-only snapshots. Hocuspocus handles WebSockets, Yjs merges edits and
 PostgreSQL stores user records, sessions, workspaces and published copies.
 
-## Local setup
+## Run locally with Docker
 
-Install Docker with Compose and Buildx. For a new installation, generate
-the two secrets once in this directory. Keep the file private and back it up.
-Changing the database password here does not update an existing volume.
+If both repositories are already checked out and `raasta-cloud/.env` exists,
+go straight to [Start the services](#3-start-the-services). Keep the existing
+`.env` and database volume.
+
+### 1. Get the code
+
+Install Git, Docker with Compose and Buildx, OpenSSL and curl. These commands
+use a POSIX shell and a GitHub SSH key with access to the private Cloud repo.
+If Docker reports a socket permission error, prefix the `docker` commands
+with `sudo`.
+
+Run these commands from the directory where you want the two repositories.
+Skip the second clone for a server-only installation.
 
 ```sh
-(umask 077; set -C; printf 'SYNC_KEY=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" > .env)
-docker compose up -d --build
-curl -f http://127.0.0.1:1234/health
+git clone git@github.com:shayan15sa/raasta-cloud.git
+git clone --branch feat/cloud-sync https://github.com/shayan15sa/raasta-notes.git
+cd raasta-cloud
 ```
 
-If Docker requires elevated access, prefix the Docker commands with sudo.
-To include the frontend, check out the cloud-enabled Raasta Notes branch
-in ../raasta-notes and use the combined stack instead.
+The combined Compose setup builds Notes from `../raasta-notes`. Cloud
+support is on `feat/cloud-sync`. No merge is needed. If you already have
+Notes, check the selected branch with `git -C ../raasta-notes branch --show-current`.
+
+### 2. Create secrets once
+
+For a fresh installation, run this inside `raasta-cloud`. It refuses to
+overwrite an existing `.env`.
 
 ```sh
-docker compose -f compose.yaml -f compose.notes.yaml up -d --build
+(
+  set -eC
+  umask 077
+  key=$(openssl rand -hex 32)
+  password=$(openssl rand -hex 24)
+  printf 'SYNC_KEY=%s\nPOSTGRES_PASSWORD=%s\n' "$key" "$password" > .env
+)
+```
+
+Keep a private backup of `.env`. The server requires `SYNC_KEY` for the
+legacy shared workspace. Account users sign in with email and password.
+Compose uses `POSTGRES_PASSWORD` to build the database URL. Changing it
+in `.env` alone will not change the password in an existing database.
+
+### 3. Start the services
+
+Run the following from `raasta-cloud` for **Cloud, PostgreSQL and Notes**.
+
+```sh
+docker compose -f compose.yaml -f compose.notes.yaml up -d --build --wait
 docker compose -f compose.yaml -f compose.notes.yaml ps
 ```
 
-Open http://localhost:8080 and choose Workspaces → Cloud account →
-Create account. Keep ws://localhost:1234, register, create a workspace
-and open it. Log in using the same account in another browser profile
-to test sync. The app starts in Browser on reload.
+For **Cloud and PostgreSQL only**, use this command instead.
 
-Existing installations retain their original key workspace under Workspaces →
-Open cloud workspace. Use the same URL and SYNC_KEY. No account is assigned
-that workspace automatically. To copy notes into a private workspace,
-export Markdown from the key workspace and import into the destination.
-The upgrade creates new tables without rewriting the existing Yjs state.
+```sh
+docker compose up -d --build --wait
+```
 
-To stop both images and PostgreSQL while keeping the data volume, run
-`docker compose -f compose.yaml -f compose.notes.yaml down`.
+In either setup, check that Cloud can reach PostgreSQL. Expect `ok`.
+
+```sh
+curl -fsS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:1234/health
+```
+
+| Service | Local address |
+| --- | --- |
+| Notes web app | [http://localhost:8080](http://localhost:8080) |
+| Cloud API | `http://localhost:1234/api/` |
+| Sync server to enter in Notes | `ws://localhost:1234` |
+| PostgreSQL | `db:5432` inside Compose only |
+
+### 4. Verify account sync
+
+1. Open [Notes](http://localhost:8080) and choose **Workspaces → Cloud account → Create account**.
+2. Keep `ws://localhost:1234`, register, create a workspace and open it.
+3. Create a note in that workspace. In a separate browser profile, sign in
+   to the same account and open the same workspace. Edit the note in one
+   window and check that the other updates.
+4. To test read-only sharing, register a second account on the same server.
+   In the owner's note choose **Share notes**, enter the second account's
+   email and click **Invite**. The recipient opens **Workspaces → Cloud account → Shared with me**.
+
+Notes opens in **Browser** after reload. Select the cloud workspace again
+to see its notes. Browser and local folder notes stay separate.
+
+For the legacy workspace, choose **Workspaces → Open cloud workspace** and
+enter the server URL and original `SYNC_KEY`. To move notes into an account
+workspace, export the Markdown and import it into the destination.
+
+### Logs, updates and shutdown
+
+From `raasta-cloud`, use the same Compose files you started with. For the
+server-only setup, omit both `-f` arguments.
+
+```sh
+# Follow server and database logs. Ctrl+C stops following the logs.
+docker compose -f compose.yaml -f compose.notes.yaml logs -f --tail=100 cloud db
+
+# Rebuild after updating the source or changing .env.
+docker compose -f compose.yaml -f compose.notes.yaml up -d --build --wait
+
+# Remove containers and keep the PostgreSQL data volume.
+docker compose -f compose.yaml -f compose.notes.yaml down
+```
+
+**Do not add `-v` to `down` unless you intend to delete the database.**
 Back up PostgreSQL separately. Sync propagates deletions.
+
+### Connect another device
+
+The default ports are bound to the laptop's loopback interface. On a phone,
+`localhost` points to the phone. For a private deployment across devices,
+use a reverse proxy on the Docker host with TLS and hostnames reachable by
+both devices. Replace these examples with your own hostnames.
+
+1. Proxy `https://notes.example.com` to `http://127.0.0.1:8080`.
+2. Proxy `https://cloud.example.com` to `http://127.0.0.1:1234`. Forward
+   HTTP requests and WebSocket upgrades, including upgrades at `/`.
+3. Set `NOTES_ORIGINS=https://notes.example.com` in `.env` and rerun the
+   combined `up` command. This replaces the default localhost allowlist.
+   To keep local browser access, append `,http://localhost:8080`.
+4. Check `https://cloud.example.com/health`, open `https://notes.example.com`
+   on both devices and enter `wss://cloud.example.com` as the sync server.
+
+Keep PostgreSQL internal. Registration is open to anyone who can reach Cloud.
 
 ## Access model and limits
 
-- Compose binds to loopback. For other devices use HTTPS for Notes and
-  proxy both HTTP and WebSocket traffic to the same Cloud origin with TLS.
-  Configure NOTES_ORIGINS as comma-separated exact frontend origins, for
-  example `https://notes.example`. The default allows localhost and loopback
-  development origins. Keep PostgreSQL internal. Use a private deployment.
 - Registration is open to clients that can reach the server. Email serves
   as a login identifier. Verification, recovery, quotas and billing are not
   implemented. Login and registration together allow 20 requests per minute
